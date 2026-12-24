@@ -471,6 +471,115 @@ export const verifyRecoveryOtp = async (
 };
 
 /**
+ * Verifies an invited Editor's one-time verification code via Supabase Auth (`type: 'invite'`)
+ * and establishes a temporary authenticated session gated by app_metadata.password_setup_required.
+ * Does NOT auto-create users and never skips mandatory password setup.
+ */
+export const verifyInviteOtp = async (
+  email: string,
+  token: string
+): Promise<{ user: User | null; session: Session | null; error: Error | null }> => {
+  const client = getSupabaseClient();
+  if (!client) {
+    return {
+      user: null,
+      session: null,
+      error: new Error('Supabase connection is not configured.'),
+    };
+  }
+
+  const cleanEmail = email.trim();
+  const cleanToken = token.replace(/\s+/g, '');
+
+  if (!cleanEmail) {
+    return {
+      user: null,
+      session: null,
+      error: new Error('Please enter your invited email address.'),
+    };
+  }
+
+  if (!/^\d{6,8}$/.test(cleanToken)) {
+    return {
+      user: null,
+      session: null,
+      error: new Error('Please enter the 6-digit numeric invitation code from your email.'),
+    };
+  }
+
+  try {
+    const { data, error } = await client.auth.verifyOtp({
+      email: cleanEmail,
+      token: cleanToken,
+      type: 'invite',
+    });
+
+    if (error) {
+      const msg = (error.message || '').toLowerCase();
+      const code = ((error as any).code || '').toLowerCase();
+
+      if (code === 'otp_expired' || msg.includes('expired')) {
+        return {
+          user: null,
+          session: null,
+          error: new Error(
+            'This invitation code has expired or has already been used. Please contact an administrator for assistance.'
+          ),
+        };
+      }
+
+      if (msg.includes('invalid') || msg.includes('token') || code.includes('otp')) {
+        return {
+          user: null,
+          session: null,
+          error: new Error(
+            'Invalid, expired, or already-used invitation verification code. Please check your email and code and try again.'
+          ),
+        };
+      }
+
+      if (msg.includes('rate limit') || msg.includes('too many')) {
+        return {
+          user: null,
+          session: null,
+          error: new Error(
+            'Too many verification attempts. Please wait a moment before trying again.'
+          ),
+        };
+      }
+
+      return {
+        user: null,
+        session: null,
+        error: new Error(error.message || 'Invitation code verification failed.'),
+      };
+    }
+
+    if (!data?.session) {
+      return {
+        user: null,
+        session: null,
+        error: new Error(
+          'Invitation verification did not establish a valid session. Please check your code or contact an administrator.'
+        ),
+      };
+    }
+
+    return {
+      user: data.user ?? data.session.user ?? null,
+      session: data.session,
+      error: null,
+    };
+  } catch (err: any) {
+    return {
+      user: null,
+      session: null,
+      error: err instanceof Error ? err : new Error(String(err)),
+    };
+  }
+};
+
+/**
  * Updates the password for the active Supabase recovery/authenticated session
  */
 export const updateUserPassword = async (

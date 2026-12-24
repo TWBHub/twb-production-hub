@@ -91,6 +91,10 @@ function createMockCoordinatorHarness(overrides?: {
     email: string,
     token: string
   ) => Promise<{ user: User | null; session: Session | null; error: Error | null }>;
+  verifyInviteOtp?: (
+    email: string,
+    token: string
+  ) => Promise<{ user: User | null; session: Session | null; error: Error | null }>;
   updateUserPassword?: (newPassword: string) => Promise<{ error: Error | null }>;
   completeInvitePasswordSetup?: (newPassword: string) => Promise<unknown>;
 }) {
@@ -148,6 +152,9 @@ function createMockCoordinatorHarness(overrides?: {
     resetPasswordForEmail: async () => ({ error: null }),
     verifyRecoveryOtp:
       overrides?.verifyRecoveryOtp ??
+      (async () => ({ user: null, session: null, error: new Error('Not configured') })),
+    verifyInviteOtp:
+      overrides?.verifyInviteOtp ??
       (async () => ({ user: null, session: null, error: new Error('Not configured') })),
     updateUserPassword: overrides?.updateUserPassword ?? (async () => ({ error: null })),
     completeInvitePasswordSetup:
@@ -792,10 +799,181 @@ test('AppContext, App, LoginView, and inviteOnboarding wire the hardened setup a
   assert.match(loginViewSource, /completeEditorInvitePasswordSetup/);
   assert.match(loginViewSource, /retryEditorInviteSessionSync/);
   assert.match(loginViewSource, /validateInviteSetupPassword/);
+  assert.match(loginViewSource, /verifyEditorInviteOtp/);
+  assert.match(loginViewSource, /Accept Editor Invitation/);
+  assert.match(appContextSource, /verifyInviteOtp\(email, token\)/);
+  assert.match(appContextSource, /verifyEditorInviteOtp/);
+
+  const authSource = fs.readFileSync(path.resolve('src/lib/auth.ts'), 'utf8');
+  assert.match(authSource, /export const verifyInviteOtp/);
+  assert.match(authSource, /type:\s*'invite'/);
+
   const cancelBtnMatch = loginViewSource.match(
     /id="btn-invite-setup-cancel"[\s\S]*?<\/button>/
   );
   assert.ok(cancelBtnMatch, 'Cancel button should exist in invite setup form');
   assert.doesNotMatch(cancelBtnMatch[0], /disabled=/);
 });
+
+test('OTP invite verification enforces password-setup gate, resists interleaved SIGNED_IN races, and completes onboarding', async () => {
+  const invitedUser = makeUser('editor-otp-1', {
+    password_setup_required: true,
+    invited_team_member_id: 'tm-otp-1',
+  });
+  const unlockedUser = makeUser('editor-otp-1', {
+    password_setup_required: false,
+    invited_team_member_id: 'tm-otp-1',
+  });
+
+  const verifyDeferred = createDeferred<{
+    user: User | null;
+    session: Session | null;
+    error: Error | null;
+  }>();
+  let setupCompleted = false;
+
+  const { coordinator, state } = createMockCoordinatorHarness({
+    getSession: async () => null,
+    getAuthoritativeAuthUser: async () => ({
+      user: setupCompleted ? unlockedUser : invitedUser,
+      invalidSession: false,
+      error: null,
+    }),
+    refreshAuthSession: async () => ({
+      session: makeSession(unlockedUser, 'refreshed-otp-jwt'),
+      user: unlockedUser,
+      authoritativeUser: unlockedUser,
+      invalidSession: false,
+      error: null,
+    }),
+    getUserProfile: async (userId: string) => ({
+      status: 'ok',
+      profile: makeProfile(userId, 'Editor'),
+      error: null,
+    }),
+    verifyInviteOtp: async () => verifyDeferred.promise,
+    completeInvitePasswordSetup: async () => {
+      setupCompleted = true;
+      return { success: true };
+    },
+  });
+
+  const firstAttempt = coordinator.verifyEditorInviteOtp('editor@twbhub.test', '123456');
+
+  // Duplicate submit while verification is in flight is rejected cleanly
+  const duplicateAttempt = await coordinator.verifyEditorInviteOtp('editor@twbhub.test', '123456');
+  assert.equal(duplicateAttempt.success, false);
+  assert.match(duplicateAttempt.error || '', /already in progress/i);
+
+  // Interleaved SIGNED_IN emitted by Supabase verifyOtp must not race past verification
+  coordinator.handleAuthStateChange('SIGNED_IN', makeSession(invitedUser, 'raced-jwt'));
+  await flushTimers();
+  assert.equal(state.currentUser, null);
+
+  verifyDeferred.resolve({
+    user: invitedUser,
+    session: makeSession(invitedUser, 'invite-otp-jwt'),
+    error: null,
+  });
+
+  const verifyRes = await firstAttempt;
+  assert.equal(verifyRes.success, true);
+  assert.equal(state.isInvitePasswordSetupRequired, true);
+  assert.equal(state.isPasswordRecovery, false);
+  assert.equal(state.currentUser, null);
+  assert.equal(state.session?.user.id, 'editor-otp-1');
+
+  // Complete password setup -> unlocks Editor workspace
+  const setupRes = await coordinator.completeEditorInvitePasswordSetup('StrongInvitePass!9');
+  assert.equal(setupRes.success, true);
+  assert.equal(state.isInvitePasswordSetupRequired, false);
+  assert.equal(state.currentUser?.id, 'editor-otp-1');
+  assert.equal(state.currentUser?.role, 'Editor');
+  assert.equal(state.activeTab, 'deliverables');
+  coordinator.dispose();
+});
+
+test('OTP invite verification fails closed for invalid codes, non-editor/inactive profiles, and mid-flight sign-out', async () => {
+  // 1. Invalid or expired OTP
+  const invalidHarness = createMockCoordinatorHarness({
+    getSession: async () => null,
+    verifyInviteOtp: async () => ({
+      user: null,
+      session: null,
+      error: new Error('Invalid, expired, or already-used invitation verification code.'),
+    }),
+  });
+  const invalidRes = await invalidHarness.coordinator.verifyEditorInviteOtp(
+    'editor@twbhub.test',
+    '000000'
+  );
+  assert.equal(invalidRes.success, false);
+  assert.equal(invalidHarness.state.isInvitePasswordSetupRequired, false);
+  assert.equal(invalidHarness.state.currentUser, null);
+  assert.match(invalidHarness.state.authError || '', /invalid/i);
+  invalidHarness.coordinator.dispose();
+
+  // 2. Inactive or non-Editor profile returned after verifyOtp fails closed with signOut
+  const nonEditorUser = makeUser('admin-disguised', { password_setup_required: true });
+  const deniedHarness = createMockCoordinatorHarness({
+    getSession: async () => null,
+    getAuthoritativeAuthUser: async () => ({
+      user: nonEditorUser,
+      invalidSession: false,
+      error: null,
+    }),
+    getUserProfile: async (userId: string) => ({
+      status: 'ok',
+      profile: makeProfile(userId, 'Manager'),
+      error: null,
+    }),
+    verifyInviteOtp: async () => ({
+      user: nonEditorUser,
+      session: makeSession(nonEditorUser),
+      error: null,
+    }),
+  });
+  const deniedRes = await deniedHarness.coordinator.verifyEditorInviteOtp(
+    'manager@twbhub.test',
+    '654321'
+  );
+  assert.equal(deniedRes.success, false);
+  assert.equal(deniedHarness.state.isInvitePasswordSetupRequired, false);
+  assert.equal(deniedHarness.state.currentUser, null);
+  assert.equal(deniedHarness.state.signOutCalls, 1);
+  deniedHarness.coordinator.dispose();
+
+  // 3. Sign out while verifyInviteOtp is in flight aborts cleanly
+  const otpDeferred = createDeferred<{
+    user: User | null;
+    session: Session | null;
+    error: Error | null;
+  }>();
+  const invitedUser = makeUser('editor-abort', { password_setup_required: true });
+  const abortHarness = createMockCoordinatorHarness({
+    getSession: async () => null,
+    getAuthoritativeAuthUser: async () => ({
+      user: invitedUser,
+      invalidSession: false,
+      error: null,
+    }),
+    verifyInviteOtp: async () => otpDeferred.promise,
+  });
+  const pendingOtp = abortHarness.coordinator.verifyEditorInviteOtp(
+    'editor@twbhub.test',
+    '112233'
+  );
+  await abortHarness.coordinator.logout();
+  otpDeferred.resolve({
+    user: invitedUser,
+    session: makeSession(invitedUser),
+    error: null,
+  });
+  const abortedRes = await pendingOtp;
+  assert.equal(abortedRes.success, false);
+  assert.equal(abortHarness.state.isInvitePasswordSetupRequired, false);
+  assert.equal(abortHarness.state.currentUser, null);
+  abortHarness.coordinator.dispose();
+});
+
 

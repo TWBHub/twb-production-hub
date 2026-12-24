@@ -38,12 +38,13 @@ export const LoginView: React.FC = () => {
     isInviteSyncPending,
     requestPasswordReset,
     verifyPasswordRecoveryOtp,
+    verifyEditorInviteOtp,
     completePasswordRecovery,
     completeEditorInvitePasswordSetup,
     retryEditorInviteSessionSync,
   } = useApp();
 
-  const [mode, setMode] = useState<'signin' | 'forgot' | 'verify_otp'>('signin');
+  const [mode, setMode] = useState<'signin' | 'forgot' | 'verify_otp' | 'accept_invite'>('signin');
   const [showPassword, setShowPassword] = useState(false);
   const [showNewPassword, setShowNewPassword] = useState(false);
 
@@ -238,6 +239,56 @@ export const LoginView: React.FC = () => {
     }
   };
 
+  const handleVerifyInviteOtpSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSubmitting) return;
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    clearAuthError();
+
+    const cleanEmail = email.trim();
+    const cleanOtp = otpCode.replace(/\s+/g, '');
+
+    if (!cleanEmail) {
+      setErrorMessage('Please enter your invited email address.');
+      return;
+    }
+
+    if (!/^\d{6,8}$/.test(cleanOtp)) {
+      setErrorMessage('Please enter the 6-digit numeric invitation code from your email.');
+      return;
+    }
+
+    const attemptVersion = ++submitVersionRef.current;
+    setIsSubmitting(true);
+    try {
+      const result = await verifyEditorInviteOtp(cleanEmail, cleanOtp);
+      if (submitVersionRef.current !== attemptVersion) return;
+      if (result.success) {
+        // Clear OTP & password fields from ephemeral state immediately
+        setOtpCode('');
+        setPassword('');
+        setNewPassword('');
+        setConfirmPassword('');
+        setSuccessMessage(
+          'Invitation code verified. Create your password below to finish activating your Editor account.'
+        );
+      } else {
+        setErrorMessage(
+          result.error ||
+            'Invalid, expired, or already-used invitation code. Please check your email and code and try again.'
+        );
+      }
+    } catch (err: any) {
+      if (submitVersionRef.current !== attemptVersion) return;
+      setErrorMessage(err?.message || 'Invitation code verification failed.');
+    } finally {
+      if (submitVersionRef.current === attemptVersion) {
+        setIsSubmitting(false);
+      }
+    }
+  };
+
   const handleInviteSetupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting) return;
@@ -394,7 +445,9 @@ export const LoginView: React.FC = () => {
                         ? 'Reset Studio Password'
                         : mode === 'verify_otp'
                           ? 'Verify Recovery Code'
-                          : 'Studio Sign In'}
+                          : mode === 'accept_invite'
+                            ? 'Accept Editor Invitation'
+                            : 'Studio Sign In'}
               </h2>
               <p className="text-[11px] text-slate-400 mt-0.5">
                 {isPasswordRecovery
@@ -407,7 +460,9 @@ export const LoginView: React.FC = () => {
                         ? 'Enter your studio email to receive a 6-digit recovery code.'
                         : mode === 'verify_otp'
                           ? 'Enter the 6-digit code sent to your studio email.'
-                          : 'Invitation-only access verified against studio records.'}
+                          : mode === 'accept_invite'
+                            ? 'Enter your invited email and 6-digit verification code to set your password.'
+                            : 'Invitation-only access verified against studio records.'}
               </p>
             </div>
             <ShieldCheck className="w-5 h-5 text-[#F1D099] shrink-0" />
@@ -850,6 +905,96 @@ export const LoginView: React.FC = () => {
                 <span>Back to Sign In</span>
               </button>
             </form>
+          ) : mode === 'accept_invite' ? (
+            /* View 3C: Accept Editor Invitation (Verify 6-Digit Invite OTP) */
+            <form onSubmit={handleVerifyInviteOtpSubmit} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Invited Email Address <span className="text-[#F1D099]">*</span>
+                </label>
+                <div className="relative">
+                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
+                    <Mail className="w-4 h-4" />
+                  </div>
+                  <input
+                    id="invite-otp-email"
+                    type="email"
+                    autoComplete="email"
+                    required
+                    disabled={isSubmitting}
+                    value={email}
+                    onChange={e => setEmail(e.target.value)}
+                    placeholder="editor@example.com"
+                    className="w-full pl-10 pr-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white placeholder-slate-500 disabled:opacity-60 focus:outline-none focus:ring-2 focus:ring-[#F1D099] focus:border-transparent transition-all"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-medium text-slate-300">
+                    6-Digit Invitation Code <span className="text-[#F1D099]">*</span>
+                  </label>
+                  <span className="text-[11px] text-slate-500">From invite email</span>
+                </div>
+                <div className="relative">
+                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
+                    <KeyRound className="w-4 h-4" />
+                  </div>
+                  <input
+                    id="invite-otp-code"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    required
+                    disabled={isSubmitting}
+                    maxLength={8}
+                    value={otpCode}
+                    onChange={e => setOtpCode(e.target.value.replace(/[^\d\s]/g, ''))}
+                    placeholder="123456"
+                    className="w-full pl-10 pr-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-xs tracking-[0.25em] font-mono text-white placeholder-slate-500 disabled:opacity-60 focus:outline-none focus:ring-2 focus:ring-[#F1D099] focus:border-transparent transition-all"
+                  />
+                </div>
+              </div>
+
+              <button
+                id="btn-verify-invite-otp-submit"
+                type="submit"
+                disabled={isSubmitting}
+                className="w-full mt-2 py-3 px-4 rounded-xl bg-[#F1D099] hover:bg-[#e7c385] active:bg-[#dbb573] disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-xs shadow-lg shadow-[#F1D099]/15 flex items-center justify-center gap-2 transition-all cursor-pointer"
+              >
+                {isSubmitting ? (
+                  <>
+                    <div className="w-4 h-4 border-2 border-slate-950 border-t-transparent rounded-full animate-spin" />
+                    <span>Verifying Invitation Code...</span>
+                  </>
+                ) : (
+                  <>
+                    <span>Verify Invitation Code</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </>
+                )}
+              </button>
+
+              <button
+                id="btn-back-to-signin-from-invite"
+                type="button"
+                onClick={() => {
+                  submitVersionRef.current += 1;
+                  setIsSubmitting(false);
+                  setOtpCode('');
+                  setPassword('');
+                  setMode('signin');
+                  setErrorMessage(null);
+                  setSuccessMessage(null);
+                  clearAuthError();
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 font-semibold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Back to Sign In</span>
+              </button>
+            </form>
           ) : (
             /* View 4: Standard Sign In */
             <form onSubmit={handleSignInSubmit} className="space-y-4">
@@ -882,6 +1027,8 @@ export const LoginView: React.FC = () => {
                     id="btn-forgot-password"
                     type="button"
                     onClick={() => {
+                      setPassword('');
+                      setOtpCode('');
                       setMode('forgot');
                       setErrorMessage(null);
                       setSuccessMessage(null);
@@ -932,6 +1079,26 @@ export const LoginView: React.FC = () => {
                     <ArrowRight className="w-4 h-4" />
                   </>
                 )}
+              </button>
+
+              <button
+                id="btn-accept-invite-mode"
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => {
+                  setPassword('');
+                  setOtpCode('');
+                  setNewPassword('');
+                  setConfirmPassword('');
+                  setMode('accept_invite');
+                  setErrorMessage(null);
+                  setSuccessMessage(null);
+                  clearAuthError();
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-200 font-semibold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-[#F1D099]" />
+                <span>Have an invitation code? Accept Editor invitation</span>
               </button>
             </form>
           )}

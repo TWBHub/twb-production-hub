@@ -33,6 +33,7 @@ import {
   signOut,
   resetPasswordForEmail,
   verifyRecoveryOtp,
+  verifyInviteOtp,
   updateUserPassword,
   onAuthStateChange,
   canAccessTab,
@@ -88,6 +89,10 @@ interface AppContextType {
   isInviteSyncPending: boolean;
   requestPasswordReset: (email: string) => Promise<{ success: boolean; error?: string }>;
   verifyPasswordRecoveryOtp: (
+    email: string,
+    token: string
+  ) => Promise<{ success: boolean; error?: string }>;
+  verifyEditorInviteOtp: (
     email: string,
     token: string
   ) => Promise<{ success: boolean; error?: string }>;
@@ -910,6 +915,8 @@ const refreshAllData = useCallback(async () => {
       resetPasswordForEmail: (email: string) => resetPasswordForEmail(email),
       verifyRecoveryOtp: (email: string, token: string) =>
         verifyRecoveryOtp(email, token),
+      verifyInviteOtp: (email: string, token: string) =>
+        verifyInviteOtp(email, token),
       updateUserPassword: (newPassword: string) => updateUserPassword(newPassword),
       completeInvitePasswordSetup: (newPassword: string) =>
         completeInvitePasswordSetup(newPassword),
@@ -995,6 +1002,16 @@ const refreshAllData = useCallback(async () => {
       return { success: false, error: 'Authentication service is unavailable.' };
     }
     return authCoordinatorRef.current.verifyPasswordRecoveryOtp(email, token);
+  };
+
+  const verifyEditorInviteOtp = async (
+    email: string,
+    token: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    if (!authCoordinatorRef.current) {
+      return { success: false, error: 'Authentication service is unavailable.' };
+    }
+    return authCoordinatorRef.current.verifyEditorInviteOtp(email, token);
   };
 
   const completePasswordRecovery = async (
@@ -1413,6 +1430,7 @@ const deleteExpense = async (id: string) => {
         isInviteSyncPending,
         requestPasswordReset,
         verifyPasswordRecoveryOtp,
+        verifyEditorInviteOtp,
         completePasswordRecovery,
         completeEditorInvitePasswordSetup,
         retryEditorInviteSessionSync,

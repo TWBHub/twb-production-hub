@@ -387,6 +387,10 @@ export interface AuthOnboardingCoordinatorDeps {
     email: string,
     token: string
   ) => Promise<{ user: User | null; session: Session | null; error: Error | null }>;
+  verifyInviteOtp?: (
+    email: string,
+    token: string
+  ) => Promise<{ user: User | null; session: Session | null; error: Error | null }>;
   updateUserPassword: (newPassword: string) => Promise<{ error: Error | null }>;
   completeInvitePasswordSetup: (newPassword: string) => Promise<unknown>;
   canAccessTab: (tab: string, role: UserRole) => boolean;
@@ -429,11 +433,13 @@ export function createAuthOnboardingCoordinator(deps: AuthOnboardingCoordinatorD
 
   let authStateVersion = 0;
   let activeLoginVersion = 0;
+  let activeInviteOtpVersion = 0;
   let inviteSetupRequestVersion = 0;
   let activeInviteSetupVersion = 0;
 
   let loginInFlight = false;
   let otpRecoveryInFlight = false;
+  let inviteOtpInFlight = false;
   let inviteSetupInFlight = false;
   let preserveAuthError = false;
 
@@ -828,6 +834,66 @@ export function createAuthOnboardingCoordinator(deps: AuthOnboardingCoordinatorD
     }
   };
 
+  const verifyEditorInviteOtp = async (
+    email: string,
+    token: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    if (inviteOtpInFlight) {
+      return {
+        success: false,
+        error: 'Invitation verification is already in progress. Please wait.',
+      };
+    }
+    if (!deps.verifyInviteOtp) {
+      return {
+        success: false,
+        error: 'Invitation verification service is unavailable.',
+      };
+    }
+
+    const inviteOtpVersion = ++authStateVersion;
+    activeInviteOtpVersion = inviteOtpVersion;
+    inviteOtpInFlight = true;
+    preserveAuthError = false;
+    inviteGatedUserId = null;
+    inviteBackendCompletedUserId = null;
+    setInviteSyncPendingState(false);
+    setAuthErrorState(null);
+    setPasswordRecoveryState(false);
+    setInviteGateState(false);
+
+    try {
+      const result = await deps.verifyInviteOtp(email, token);
+      if (!isMounted || authStateVersion !== inviteOtpVersion) {
+        return { success: false };
+      }
+
+      if (result.error || !result.session) {
+        const msg =
+          result.error?.message ||
+          'Failed to verify invitation code. Please check your email and code and try again.';
+        setAuthErrorState(msg);
+        return { success: false, error: msg };
+      }
+
+      return await verifyAndApplySessionProfile(result.session, {
+        redirectOnSuccess: true,
+        expectedVersion: inviteOtpVersion,
+      });
+    } catch (err: any) {
+      if (!isMounted || authStateVersion !== inviteOtpVersion) {
+        return { success: false };
+      }
+      const msg = err?.message || 'Invitation code verification failed.';
+      setAuthErrorState(msg);
+      return { success: false, error: msg };
+    } finally {
+      if (activeInviteOtpVersion === inviteOtpVersion) {
+        inviteOtpInFlight = false;
+      }
+    }
+  };
+
   const completePasswordRecovery = async (
     newPassword: string
   ): Promise<{ success: boolean; error?: string }> => {
@@ -1090,10 +1156,12 @@ export function createAuthOnboardingCoordinator(deps: AuthOnboardingCoordinatorD
   const logout = async (): Promise<void> => {
     authStateVersion += 1;
     activeLoginVersion = authStateVersion;
+    activeInviteOtpVersion = authStateVersion;
     inviteSetupRequestVersion += 1;
     activeInviteSetupVersion = inviteSetupRequestVersion;
     preserveAuthError = false;
     otpRecoveryInFlight = false;
+    inviteOtpInFlight = false;
     loginInFlight = false;
     inviteSetupInFlight = false;
     setPasswordRecoveryState(false);
@@ -1182,10 +1250,12 @@ export function createAuthOnboardingCoordinator(deps: AuthOnboardingCoordinatorD
     if (event === 'SIGNED_OUT') {
       authStateVersion += 1;
       activeLoginVersion = authStateVersion;
+      activeInviteOtpVersion = authStateVersion;
       inviteSetupRequestVersion += 1;
       activeInviteSetupVersion = inviteSetupRequestVersion;
       loginInFlight = false;
       otpRecoveryInFlight = false;
+      inviteOtpInFlight = false;
       inviteSetupInFlight = false;
       setPasswordRecoveryState(false);
       clearAuthenticatedAppState();
@@ -1217,7 +1287,7 @@ export function createAuthOnboardingCoordinator(deps: AuthOnboardingCoordinatorD
         return;
       }
 
-      if ((event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && loginInFlight) {
+      if ((event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && (loginInFlight || inviteOtpInFlight)) {
         return;
       }
 
@@ -1304,6 +1374,7 @@ export function createAuthOnboardingCoordinator(deps: AuthOnboardingCoordinatorD
     isMounted = false;
     authStateVersion += 1;
     activeLoginVersion = authStateVersion;
+    activeInviteOtpVersion = authStateVersion;
     inviteSetupRequestVersion += 1;
     activeInviteSetupVersion = inviteSetupRequestVersion;
     scheduledTimers.forEach(timerId => clearTimeout(timerId));
@@ -1317,6 +1388,7 @@ export function createAuthOnboardingCoordinator(deps: AuthOnboardingCoordinatorD
     login,
     requestPasswordReset,
     verifyPasswordRecoveryOtp,
+    verifyEditorInviteOtp,
     completePasswordRecovery,
     completeEditorInvitePasswordSetup,
     retryEditorInviteSessionSync,
@@ -1338,6 +1410,7 @@ export function createAuthOnboardingCoordinator(deps: AuthOnboardingCoordinatorD
       inviteSetupRequestVersion,
       activeInviteSetupVersion,
       inviteSetupInFlight,
+      inviteOtpInFlight,
       loginInFlight,
     }),
   };

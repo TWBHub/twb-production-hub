@@ -1278,12 +1278,12 @@ const TeamMembersViewContent: React.FC = () => {
               </div>
 
               <p className="text-xs leading-relaxed text-slate-600">
-                This will email an invitation link so{' '}
+                This will email a one-time invitation verification code so{' '}
                 <span className="font-medium text-slate-800">
                   {inviteTarget.name}
                 </span>{' '}
-                can confirm their address, set a password, and access their
-                assigned deliverables in TWB Hub.
+                can confirm their address in TWB Hub, set a password, and access
+                their assigned deliverables.
               </p>
 
               {(() => {
